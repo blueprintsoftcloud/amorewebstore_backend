@@ -12,9 +12,11 @@ export const cartAddSchema = z.object({
   // has to be declared even though it's nullable/optional, or it never reaches the
   // controller at all.
   variantId: objectId.nullable().optional(),
+  selectedPlace: z.string().trim().max(100).nullable().optional(),
 });
 
 export const cartUpdateQuantitySchema = z.object({
   quantity: z.coerce.number().int().min(1).max(999),
   variantId: objectId.nullable().optional(),
+  selectedPlace: z.string().trim().max(100).nullable().optional(),
 });

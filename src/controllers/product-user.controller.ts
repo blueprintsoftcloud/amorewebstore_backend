@@ -6,24 +6,128 @@ import { getCachedSubtreeCategoryIds } from "../utils/categoryTree";
 import { getCached } from "../utils/cache";
 import { buildAttributeValueWhereConditions } from "../utils/attributeFilter";
 import { expandProductsWithVariants, paginateListingRows } from "../utils/productVariant";
+import { getActiveDailyPlaces, filterValidPlaces } from "../utils/dailyPlacesSync";
 
 // GET /api/user/categories  — lightweight category list for user display
-export const getAllCategories = async (_req: Request, res: Response) => {
+export const getAllCategories = async (req: Request, res: Response) => {
   try {
-    // Nav categories are read on nearly every storefront page and rarely change —
-    // see cache.ts's TTL-backstopped in-process cache (same pattern as home-banners).
-    const categories = await getCached("user-categories:nav", () =>
-      prisma.category.findMany({
-        where: { isActive: true },
-        select: { id: true, name: true, image: true, parentId: true, showInNav: true, navOrder: true, showFilters: true },
-        // navOrder only matters (and is only set) for top-level categories — subcategories
-        // all default to 0 and fall back to alphabetical among themselves either way.
-        orderBy: { navOrder: "asc", name: "asc" },
-      }),
-    );
-    res
-      .status(200)
-      .json({ message: "Category fetched in user display", categories });
+    const rawSearch = (req.query.search || req.query.q || "") as string;
+    const q = typeof rawSearch === "string" ? rawSearch.trim() : "";
+
+    // If no search query provided, return the cached active category navigation list
+    if (!q) {
+      const categories = await getCached("user-categories:nav", () =>
+        prisma.category.findMany({
+          where: { isActive: true },
+          select: { id: true, name: true, image: true, description: true, parentId: true, showInNav: true, navOrder: true, showFilters: true },
+          // navOrder only matters (and is only set) for top-level categories — subcategories
+          // all default to 0 and fall back to alphabetical among themselves either way.
+          orderBy: { navOrder: "asc", name: "asc" },
+        }),
+      );
+      return res
+        .status(200)
+        .json({ message: "Category fetched in user display", categories });
+    }
+
+    // Direct database search: match name, description, or category code (case-insensitive)
+    const matchingCategories = await prisma.category.findMany({
+      where: {
+        isActive: true,
+        OR: [
+          { name: { contains: q, mode: "insensitive" } },
+          { description: { contains: q, mode: "insensitive" } },
+          { code: { contains: q, mode: "insensitive" } },
+        ],
+      },
+      select: {
+        id: true,
+        name: true,
+        image: true,
+        description: true,
+        parentId: true,
+        showInNav: true,
+        navOrder: true,
+        showFilters: true,
+      },
+      orderBy: { navOrder: "asc", name: "asc" },
+    });
+
+    if (matchingCategories.length === 0) {
+      return res.status(200).json({
+        message: "No categories match the search query",
+        search: q,
+        total: 0,
+        categories: [],
+      });
+    }
+
+    // Preserve storefront hierarchy:
+    // 1. If a matching category is a subcategory, ensure its parent category is included.
+    // 2. If a matching category is a parent category, ensure its direct subcategories are included.
+    const categoryMap = new Map<string, any>();
+    matchingCategories.forEach((cat: any) => categoryMap.set(String(cat.id), cat));
+
+    const missingParentIds = matchingCategories
+      .map((c: any) => (c.parentId ? String(c.parentId) : null))
+      .filter((pid: string | null): pid is string => !!pid && !categoryMap.has(pid));
+
+    const matchedRootIds = matchingCategories
+      .filter((c: any) => !c.parentId)
+      .map((c: any) => String(c.id));
+
+    const extraFetches: Promise<any>[] = [];
+    if (missingParentIds.length > 0) {
+      extraFetches.push(
+        prisma.category.findMany({
+          where: { id: { in: missingParentIds }, isActive: true },
+          select: {
+            id: true,
+            name: true,
+            image: true,
+            description: true,
+            parentId: true,
+            showInNav: true,
+            navOrder: true,
+            showFilters: true,
+          },
+        })
+      );
+    }
+    if (matchedRootIds.length > 0) {
+      extraFetches.push(
+        prisma.category.findMany({
+          where: { parentId: { in: matchedRootIds }, isActive: true },
+          select: {
+            id: true,
+            name: true,
+            image: true,
+            description: true,
+            parentId: true,
+            showInNav: true,
+            navOrder: true,
+            showFilters: true,
+          },
+        })
+      );
+    }
+
+    if (extraFetches.length > 0) {
+      const extraResults = await Promise.all(extraFetches);
+      extraResults.flat().forEach((cat: any) => {
+        if (cat && cat.id) {
+          categoryMap.set(String(cat.id), cat);
+        }
+      });
+    }
+
+    const categories = Array.from(categoryMap.values());
+    return res.status(200).json({
+      message: "Categories matched backend search",
+      search: q,
+      total: categories.length,
+      categories,
+    });
   } catch (err: any) {
     logger.error("getAllCategories error", err);
     res.status(500).json({ message: "Error in category fetching" });
@@ -52,7 +156,7 @@ export const getAllProducts = async (req: Request, res: Response) => {
           id: true,
           name: true,
           image: true,
-          description: true,
+          description: true, isDailyProduct: true, deliverToAllPlaces: true, availablePlaces: true,
           brand: true,
           price: true,
           discount: true,
@@ -65,9 +169,22 @@ export const getAllProducts = async (req: Request, res: Response) => {
       prisma.product.count({ where }),
     ]);
 
+    const activePlaces = await getActiveDailyPlaces();
+    const sanitizedProducts = products.map((p: any) => {
+      if (!p.isDailyProduct) return p;
+      const deliverToAll = Boolean(p.deliverToAllPlaces);
+      return {
+        ...p,
+        deliverToAllPlaces: deliverToAll,
+        availablePlaces: deliverToAll
+          ? activePlaces
+          : filterValidPlaces(p.availablePlaces, activePlaces),
+      };
+    });
+
     res.status(200).json({
       message: "Products fetched successfully",
-      products,
+      products: sanitizedProducts,
       pagination: {
         total,
         page: Math.max(parseInt(page ?? "1") || 1, 1),
@@ -268,7 +385,7 @@ export const productCard = async (req: Request, res: Response) => {
           price: true,
           discount: true,
           image: true,
-          stock: true,
+          stock: true, isDailyProduct: true, deliverToAllPlaces: true, availablePlaces: true,
           rating: true,
         },
         take: 4,
@@ -292,15 +409,39 @@ export const productCard = async (req: Request, res: Response) => {
     // (a disabled variant's stock doesn't count, even if nonzero).
     const inStock = variants.length > 0 ? variants.some((v: any) => v.isActive && v.stock > 0) : product.stock > 0;
 
+    const activePlaces = await getActiveDailyPlaces();
+    const isDaily = Boolean((product as any).isDailyProduct);
+    const deliverToAll = Boolean((product as any).deliverToAllPlaces);
+    const sanitizedProduct = {
+      ...product,
+      isDailyProduct: isDaily,
+      deliverToAllPlaces: deliverToAll,
+      availablePlaces: isDaily
+        ? deliverToAll
+          ? activePlaces
+          : filterValidPlaces((product as any).availablePlaces, activePlaces)
+        : [],
+      variants,
+      inStock,
+      stockStatus: inStock ? "In Stock" : "Out of Stock",
+    };
+
+    const sanitizedRelated = relatedProducts.map((rel: any) => {
+      if (!rel.isDailyProduct) return rel;
+      const relDeliverToAll = Boolean(rel.deliverToAllPlaces);
+      return {
+        ...rel,
+        deliverToAllPlaces: relDeliverToAll,
+        availablePlaces: relDeliverToAll
+          ? activePlaces
+          : filterValidPlaces(rel.availablePlaces, activePlaces),
+      };
+    });
+
     res.status(200).json({
       message: "Product details fetched successfully",
-      product: {
-        ...product,
-        variants,
-        inStock,
-        stockStatus: inStock ? "In Stock" : "Out of Stock",
-      },
-      relatedProducts,
+      product: sanitizedProduct,
+      relatedProducts: sanitizedRelated,
     });
   } catch (err: any) {
     logger.error("productCard error", err);
@@ -392,7 +533,7 @@ export const searchProducts = async (req: Request, res: Response) => {
         price: true,
         discount: true,
         rating: true,
-        numReviews: true,
+        numReviews: true, isDailyProduct: true, deliverToAllPlaces: true, availablePlaces: true,
         image: true,
         category: { select: { id: true, name: true } },
       },

@@ -3,6 +3,7 @@ import { AppSetting, DeliveryPartner } from "../models/mongoose";
 import logger from "../utils/logger";
 import { createAuditLog } from "../utils/auditLog";
 import { env } from "../config/env";
+import { syncDailyPlacesWithProducts } from "../utils/dailyPlacesSync";
 
 export const resolvePartnerTrackingUrl = (partnerName: string): string => {
   const norm = partnerName.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -611,5 +612,77 @@ export const deleteTrackingPartner = async (req: Request, res: Response) => {
   } catch (err: any) {
     logger.error("deleteTrackingPartner error", err);
     res.status(500).json({ message: "Failed to delete tracking partner" });
+  }
+};
+
+// ── Daily Products Delivery Places (Under 5 km) ───────────────────────────────
+const DAILY_PLACES_KEY = "DAILY_DELIVERY_PLACES";
+
+const parsePlacesValue = (raw: unknown): string[] => {
+  if (!raw) return [];
+  let arr: unknown[] = [];
+  if (Array.isArray(raw)) {
+    arr = raw;
+  } else if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {
+      arr = raw.split(",");
+    }
+  }
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of arr) {
+    const val = String(item ?? "").trim();
+    if (!val) continue;
+    const key = val.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      cleaned.push(val);
+    }
+  }
+  return cleaned;
+};
+
+// GET /api/settings/daily-places  (admin / staff)
+export const getDailyDeliveryPlaces = async (_req: Request, res: Response) => {
+  try {
+    const setting = await AppSetting.findOne({ key: DAILY_PLACES_KEY }).lean();
+    const places = parsePlacesValue(setting?.value);
+    res.status(200).json({ places });
+  } catch (err: any) {
+    logger.error("getDailyDeliveryPlaces error", err);
+    res.status(500).json({ message: "Failed to fetch daily delivery places" });
+  }
+};
+
+// PUT /api/settings/daily-places  (admin / staff)
+export const updateDailyDeliveryPlaces = async (req: Request, res: Response) => {
+  try {
+    const places = parsePlacesValue(req.body?.places);
+    await AppSetting.findOneAndUpdate(
+      { key: DAILY_PLACES_KEY },
+      { key: DAILY_PLACES_KEY, value: JSON.stringify(places) },
+      { upsert: true, new: true }
+    );
+
+    // Prune removed places from all products immediately
+    await syncDailyPlacesWithProducts(places);
+
+    await createAuditLog({
+      req,
+      action: "UPDATE_DAILY_DELIVERY_PLACES",
+      entity: "AppSetting",
+      details: { places },
+    });
+
+    res.status(200).json({
+      message: "Daily delivery places updated",
+      places,
+    });
+  } catch (err: any) {
+    logger.error("updateDailyDeliveryPlaces error", err);
+    res.status(500).json({ message: "Failed to update daily delivery places" });
   }
 };

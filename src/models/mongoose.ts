@@ -80,6 +80,7 @@ export interface IAddress extends Document {
   state: string;
   zipCode: string;
   country: string;
+  locality?: string;
   landmark?: string;
   isDefault: boolean;
   latitude?: number;
@@ -96,6 +97,7 @@ const AddressSchema = new Schema<IAddress>(
     state: { type: String, required: true },
     zipCode: { type: String, required: true },
     country: { type: String, default: 'India' },
+    locality: String,
     landmark: String,
     isDefault: { type: Boolean, default: false },
     latitude: Number,
@@ -169,6 +171,16 @@ export const DeliveryPartner = mongoose.model<IDeliveryPartner>('DeliveryPartner
 
 // ───────────────────────────── PRODUCT ───────────────────────────────
 
+export interface IProductSpecification {
+  key: string;
+  value: string;
+}
+
+export interface IProductCustomSection {
+  heading: string;
+  content: string;
+}
+
 export interface IProduct extends Document {
   code: string;
   name: string;
@@ -176,6 +188,9 @@ export interface IProduct extends Document {
   brand?: string;
   metaTitle?: string;
   metaDescription?: string;
+  materialCare?: string;
+  customSections?: IProductCustomSection[];
+  specifications?: IProductSpecification[];
   purchasePrice?: number;
   price: number;
   stock: number;
@@ -189,6 +204,9 @@ export interface IProduct extends Document {
   isActive: boolean;
   isFeatured: boolean;
   featuredOrder?: number;
+  isDailyProduct: boolean;
+  deliverToAllPlaces?: boolean;
+  availablePlaces: string[];
   categoryId: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
@@ -202,6 +220,25 @@ const ProductSchema = new Schema<IProduct>(
     brand: String,
     metaTitle: String,
     metaDescription: String,
+    materialCare: { type: String, default: null },
+    customSections: {
+      type: [
+        {
+          heading: { type: String, required: true },
+          content: { type: String, required: true },
+        },
+      ],
+      default: [],
+    },
+    specifications: {
+      type: [
+        {
+          key: { type: String, required: true },
+          value: { type: String, required: true },
+        },
+      ],
+      default: [],
+    },
     purchasePrice: Number,
     price: { type: Number, required: true },
     stock: { type: Number, default: 0 },
@@ -215,6 +252,9 @@ const ProductSchema = new Schema<IProduct>(
     isActive: { type: Boolean, default: true },
     isFeatured: { type: Boolean, default: false },
     featuredOrder: Number,
+    isDailyProduct: { type: Boolean, default: false },
+    deliverToAllPlaces: { type: Boolean, default: false },
+    availablePlaces: { type: [String], default: [] },
     categoryId: { type: Schema.Types.ObjectId, ref: 'Category', required: true },
   },
   { timestamps: true }
@@ -413,6 +453,8 @@ export interface ICartItem extends Document {
   /** Set only for products that have ProductVariant rows — see cart.controller.ts's
    * cartAdd. Null for plain single-SKU products, same as always. */
   variantId?: mongoose.Types.ObjectId | null;
+  /** Selected delivery place (under 5 km) when product.isDailyProduct is true. */
+  selectedPlace?: string | null;
   quantity: number;
   createdAt: Date;
   updatedAt: Date;
@@ -423,6 +465,7 @@ const CartItemSchema = new Schema<ICartItem>(
     cartId: { type: Schema.Types.ObjectId, ref: 'Cart', required: true },
     productId: { type: Schema.Types.ObjectId, ref: 'Product', required: true },
     variantId: { type: Schema.Types.ObjectId, ref: 'ProductVariant', default: null },
+    selectedPlace: { type: String, default: null },
     quantity: { type: Number, default: 1 },
   },
   { timestamps: true }
@@ -451,6 +494,8 @@ export interface IOrderItem extends Document {
   /** Carried over from CartItem.variantId at checkout — see order.controller.ts.
    * Null for plain single-SKU products. */
   variantId?: mongoose.Types.ObjectId | null;
+  /** Carried over from CartItem.selectedPlace at checkout for daily (under 5 km) products. */
+  selectedPlace?: string | null;
   quantity: number;
   price: number;
 }
@@ -495,6 +540,7 @@ const OrderItemSchema = new Schema<IOrderItem>(
     orderId: { type: Schema.Types.ObjectId, ref: 'Order', required: true },
     productId: { type: Schema.Types.ObjectId, ref: 'Product', required: true },
     variantId: { type: Schema.Types.ObjectId, ref: 'ProductVariant', default: null },
+    selectedPlace: { type: String, default: null },
     quantity: { type: Number, required: true },
     price: { type: Number, required: true },
   }
@@ -723,6 +769,8 @@ export interface ICoupon extends Document {
   maxUses?: number;
   usedCount: number;
   isActive: boolean;
+  showToCustomer: boolean;
+  colorTheme?: string;
   expiresAt?: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -738,6 +786,8 @@ const CouponSchema = new Schema<ICoupon>(
     maxUses: Number,
     usedCount: { type: Number, default: 0 },
     isActive: { type: Boolean, default: true },
+    showToCustomer: { type: Boolean, default: false },
+    colorTheme: { type: String, default: null },
     expiresAt: Date,
   },
   { timestamps: true }

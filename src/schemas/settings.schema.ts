@@ -23,3 +23,7 @@ export const updateTrackingPartnerSettingsSchema = z.object({
   partnerUrls: z.record(z.string(), z.string()).optional(),
   deletedPartners: z.array(z.string().trim()).optional(),
 });
+
+export const updateDailyPlacesSchema = z.object({
+  places: z.array(z.string().trim().min(1, "Place name cannot be empty").max(100, "Place name too long")).default([]),
+});

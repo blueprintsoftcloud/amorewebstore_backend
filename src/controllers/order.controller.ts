@@ -152,10 +152,11 @@ export const preCheckout = async (req: Request, res: Response) => {
 export const placeOrder = async (req: Request, res: Response) => {
   try {
     const userId = req.user!.id;
-    const { couponId, buyNowProductId, buyNowVariantId, shippingAddress: incomingAddress } = req.body as {
+    const { couponId, buyNowProductId, buyNowVariantId, buyNowSelectedPlace, shippingAddress: incomingAddress } = req.body as {
       couponId?: string;
       buyNowProductId?: string;
       buyNowVariantId?: string;
+      buyNowSelectedPlace?: string | null;
       shippingAddress?: any;
     };
 
@@ -176,7 +177,8 @@ export const placeOrder = async (req: Request, res: Response) => {
     const eligibleItems = buyNowProductId
       ? cart.items.filter((i: any) =>
           i.product.id === buyNowProductId &&
-          (!buyNowVariantId || i.variantId === buyNowVariantId),
+          (!buyNowVariantId || i.variantId === buyNowVariantId) &&
+          (!buyNowSelectedPlace || i.selectedPlace === buyNowSelectedPlace),
         )
       : cart.items;
 
@@ -191,6 +193,7 @@ export const placeOrder = async (req: Request, res: Response) => {
       return {
         productId: item.product.id,
         variantId: item.variantId ?? null,
+        selectedPlace: item.selectedPlace ?? null,
         quantity: item.quantity,
         price: price,
       };
@@ -329,8 +332,8 @@ export const placeOrder = async (req: Request, res: Response) => {
 // POST /api/orders/verify  (authenticated)
 export const verifyPayment = async (req: Request, res: Response) => {
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, buyNowProductId, buyNowVariantId } =
-      req.body as { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string; buyNowProductId?: string; buyNowVariantId?: string };
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, buyNowProductId, buyNowVariantId, buyNowSelectedPlace } =
+      req.body as { razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string; buyNowProductId?: string; buyNowVariantId?: string; buyNowSelectedPlace?: string | null };
     const userId = req.user!.id;
 
     const body = `${razorpay_order_id}|${razorpay_payment_id}`;
@@ -404,6 +407,7 @@ export const verifyPayment = async (req: Request, res: Response) => {
               cart: { userId },
               productId: buyNowProductId,
               ...(buyNowVariantId ? { variantId: buyNowVariantId } : {}),
+              ...(buyNowSelectedPlace ? { selectedPlace: buyNowSelectedPlace } : {}),
             },
           });
         } else {
@@ -496,14 +500,223 @@ export const verifyPayment = async (req: Request, res: Response) => {
   }
 };
 
+// POST /api/order/razorpay-webhook (unauthenticated, signature-verified server-to-server)
+export const handleRazorpayWebhook = async (req: Request, res: Response) => {
+  try {
+    const signature = req.headers["x-razorpay-signature"] as string;
+    if (!signature) {
+      logger.warn("[Razorpay Webhook] Missing x-razorpay-signature header");
+      return res.status(400).json({ message: "Missing webhook signature" });
+    }
+
+    const webhookSecret = env.RAZORPAY_WEBHOOK_SECRET || env.RAZORPAY_KEY_SECRET;
+    const rawPayload = (req as any).rawBody || JSON.stringify(req.body);
+
+    const expectedSignature = crypto
+      .createHmac("sha256", webhookSecret)
+      .update(rawPayload)
+      .digest("hex");
+
+    const isMatch =
+      typeof signature === "string" &&
+      signature.length === expectedSignature.length &&
+      crypto.timingSafeEqual(Buffer.from(signature, "utf-8"), Buffer.from(expectedSignature, "utf-8"));
+
+    if (!isMatch) {
+      logger.warn("[Razorpay Webhook] Signature verification failed");
+      return res.status(400).json({ message: "Invalid webhook signature" });
+    }
+
+    const event = req.body?.event;
+    logger.info(`[Razorpay Webhook] Received valid event: ${event}`);
+
+    // 1. Payment Success: payment.captured or order.paid
+    if (event === "payment.captured" || event === "order.paid") {
+      const paymentEntity = req.body?.payload?.payment?.entity;
+      const orderEntity = req.body?.payload?.order?.entity;
+      const rzpOrderId = paymentEntity?.order_id || orderEntity?.id;
+      const rzpPaymentId = paymentEntity?.id;
+
+      if (!rzpOrderId) {
+        return res.status(200).json({ message: "Acknowledged: no order_id in payload" });
+      }
+
+      const order = await prisma.order.findFirst({
+        where: { razorpayOrderId: rzpOrderId },
+        include: { items: true },
+      });
+
+      if (!order) {
+        logger.warn(`[Razorpay Webhook] No matching order found for razorpayOrderId: ${rzpOrderId}`);
+        return res.status(200).json({ message: "Order not found" });
+      }
+
+      // Idempotency guard: If already marked PAID, return success without duplicate side-effects
+      if (order.paymentStatus === "PAID") {
+        return res.status(200).json({ message: "Order already confirmed and paid", orderId: order.id });
+      }
+
+      const shortId = order.id.slice(-6);
+
+      const updated = await prisma.$transaction(async (tx: typeof prisma) => {
+        const updatedOrder = await tx.order.update({
+          where: { id: order.id, paymentStatus: { not: "PAID" } },
+          data: {
+            paymentStatus: "PAID",
+            orderStatus: "CONFIRMED",
+            razorpayPaymentId: rzpPaymentId || order.razorpayPaymentId,
+            razorpaySignature: signature,
+          },
+        });
+        if (!updatedOrder) return null; // Lost race to concurrent frontend verification call
+
+        await tx.paymentLog.create({
+          data: {
+            orderId: order.id,
+            userId: order.userId,
+            event: "PAYMENT_SUCCESS",
+            razorpayOrderId: rzpOrderId,
+            razorpayPaymentId: rzpPaymentId,
+            razorpaySignature: signature,
+            paymentMethod: "ONLINE",
+            paymentStatus: "PAID",
+            amount: order.finalAmount,
+            signatureValid: true,
+            gatewayResponse: {
+              source: "webhook",
+              event,
+              razorpayOrderId: rzpOrderId,
+              razorpayPaymentId: rzpPaymentId,
+            },
+            ipAddress: req.ip ?? null,
+          },
+        });
+
+        // Clear user's cart
+        await tx.cart.deleteMany({ where: { userId: order.userId } });
+
+        return updatedOrder;
+      });
+
+      if (updated) {
+        void (async () => {
+          try {
+            const user = await prisma.user.findUnique({
+              where: { id: order.userId },
+              select: { username: true, email: true },
+            });
+            const adminIds = await getAdminRecipients();
+            const orderRecipients = await getAdminAndStaffRecipients("ORDER_VIEW");
+            await notifyUsers(req, order.id, `New Order from ${user?.username || "Customer"}: ₹${order.finalAmount}`, "NEW_ORDER", order.userId, orderRecipients);
+            await notifyUsers(req, order.id, `Payment Confirmed: Order #${shortId} by ${user?.username || "Customer"}`, "PAYMENT_SUCCESS", order.userId, adminIds);
+            await notifyUsers(req, order.id, `Success! Payment confirmed for order #${shortId}`, "PAYMENT_SUCCESS", order.userId, [order.userId]);
+
+            if (user?.email) {
+              try {
+                await sendEmail({
+                  to: user.email,
+                  toName: user.username,
+                  ...orderConfirmationEmailPayload(shortId, user.username, updated.finalAmount.toFixed(2), "ONLINE"),
+                });
+                logger.info(`[Razorpay Webhook] Order confirmation email sent to ${user.email}`);
+              } catch (emailErr) {
+                logger.error("[Razorpay Webhook] Order confirmation email failed", emailErr);
+              }
+            }
+          } catch (bgErr) {
+            logger.error("[Razorpay Webhook] Post-processing notification/email error", bgErr);
+          }
+        })();
+      }
+
+      return res.status(200).json({ message: "Payment verified and order confirmed", orderId: order.id });
+    }
+
+    // 2. Payment Failure: payment.failed
+    if (event === "payment.failed") {
+      const paymentEntity = req.body?.payload?.payment?.entity;
+      const rzpOrderId = paymentEntity?.order_id;
+      const rzpPaymentId = paymentEntity?.id;
+
+      if (!rzpOrderId) {
+        return res.status(200).json({ message: "Acknowledged: no order_id in payload" });
+      }
+
+      const order = await prisma.order.findFirst({
+        where: { razorpayOrderId: rzpOrderId },
+        include: { items: true },
+      });
+
+      if (!order) {
+        return res.status(200).json({ message: "Order not found" });
+      }
+
+      // If the order is still waiting in PROCESSING, cancel it and release inventory back
+      if (order.orderStatus === "PROCESSING") {
+        const cancelled = await prisma.order.update({
+          where: { id: order.id, orderStatus: "PROCESSING" },
+          data: {
+            orderStatus: "CANCELLED",
+            paymentStatus: "FAILED",
+          },
+        });
+
+        if (cancelled) {
+          await restoreStock({
+            orderId: order.id,
+            items: order.items.map((item: any) => ({
+              productId: item.productId,
+              variantId: item.variantId ?? null,
+              quantity: item.quantity,
+            })),
+          });
+
+          await prisma.paymentLog.create({
+            data: {
+              orderId: order.id,
+              userId: order.userId,
+              event: "PAYMENT_FAILED",
+              razorpayOrderId: rzpOrderId,
+              razorpayPaymentId: rzpPaymentId,
+              razorpaySignature: signature,
+              paymentMethod: "ONLINE",
+              paymentStatus: "FAILED",
+              amount: order.finalAmount,
+              signatureValid: true,
+              gatewayResponse: {
+                source: "webhook",
+                event,
+                error_code: paymentEntity?.error_code,
+                error_description: paymentEntity?.error_description,
+              },
+              ipAddress: req.ip ?? null,
+            },
+          });
+
+          logger.info(`[Razorpay Webhook] Order #${order.id} marked CANCELLED and stock restored`);
+        }
+      }
+
+      return res.status(200).json({ message: "Payment failure recorded" });
+    }
+
+    // Acknowledge any other events safely with 200
+    return res.status(200).json({ message: `Event ${event} acknowledged` });
+  } catch (err: any) {
+    logger.error("[Razorpay Webhook] Error processing event", err);
+    return res.status(500).json({ message: "Webhook processing error", error: err.message });
+  }
+};
+
 // POST /api/orders/place-pod  (authenticated) — Pay on Delivery
 export const placeOrderPOD = async (req: Request, res: Response) => {
   try {
     const userId = req.user!.id;
-    const { couponId, buyNowProductId, buyNowVariantId, shippingAddress: incomingAddress } = req.body as {
+    const { couponId, buyNowProductId, buyNowVariantId, buyNowSelectedPlace, shippingAddress: incomingAddress } = req.body as {
       couponId?: string;
       buyNowProductId?: string;
       buyNowVariantId?: string;
+      buyNowSelectedPlace?: string | null;
       shippingAddress?: any;
     };
 
@@ -532,7 +745,8 @@ export const placeOrderPOD = async (req: Request, res: Response) => {
     const eligibleItems = buyNowProductId
       ? cart.items.filter((i: any) =>
           i.product.id === buyNowProductId &&
-          (!buyNowVariantId || i.variantId === buyNowVariantId),
+          (!buyNowVariantId || i.variantId === buyNowVariantId) &&
+          (!buyNowSelectedPlace || i.selectedPlace === buyNowSelectedPlace),
         )
       : cart.items;
 
@@ -546,6 +760,7 @@ export const placeOrderPOD = async (req: Request, res: Response) => {
       return {
         productId: item.product.id,
         variantId: item.variantId ?? null,
+        selectedPlace: item.selectedPlace ?? null,
         quantity: item.quantity,
         price: price,
       };
@@ -644,6 +859,7 @@ export const placeOrderPOD = async (req: Request, res: Response) => {
             cart: { userId },
             productId: buyNowProductId,
             ...(buyNowVariantId ? { variantId: buyNowVariantId } : {}),
+            ...(buyNowSelectedPlace ? { selectedPlace: buyNowSelectedPlace } : {}),
           },
         });
       } else {
@@ -711,10 +927,11 @@ export const placeOrderPOD = async (req: Request, res: Response) => {
 export const placeOrderQR = async (req: Request, res: Response) => {
   try {
     const userId = req.user!.id;
-    const { couponId, buyNowProductId, buyNowVariantId, transactionId, shippingAddress: rawShippingAddress } = req.body as {
+    const { couponId, buyNowProductId, buyNowVariantId, buyNowSelectedPlace, transactionId, shippingAddress: rawShippingAddress } = req.body as {
       couponId?: string;
       buyNowProductId?: string;
       buyNowVariantId?: string;
+      buyNowSelectedPlace?: string | null;
       transactionId?: string;
       shippingAddress?: any;
     };
@@ -746,8 +963,6 @@ export const placeOrderQR = async (req: Request, res: Response) => {
       screenshotUrl = await uploadToCloudinary(req.file.buffer, "payment_receipts");
     }
 
-    // Transaction ID and screenshot are optional for QR orders
-
     const [address, cart] = await Promise.all([
       prisma.address.findFirst({ where: { userId, isDefault: true } }),
       prisma.cart.findUnique({
@@ -776,7 +991,8 @@ export const placeOrderQR = async (req: Request, res: Response) => {
     const eligibleItems = buyNowProductId
       ? cart.items.filter((i: any) =>
           i.product.id === buyNowProductId &&
-          (!buyNowVariantId || i.variantId === buyNowVariantId),
+          (!buyNowVariantId || i.variantId === buyNowVariantId) &&
+          (!buyNowSelectedPlace || i.selectedPlace === buyNowSelectedPlace),
         )
       : cart.items;
 
@@ -792,6 +1008,7 @@ export const placeOrderQR = async (req: Request, res: Response) => {
       return {
         productId: item.product.id,
         variantId: item.variantId ?? null,
+        selectedPlace: item.selectedPlace ?? null,
         quantity: item.quantity,
         price: price,
       };
@@ -886,6 +1103,7 @@ export const placeOrderQR = async (req: Request, res: Response) => {
             cart: { userId },
             productId: buyNowProductId,
             ...(buyNowVariantId ? { variantId: buyNowVariantId } : {}),
+            ...(buyNowSelectedPlace ? { selectedPlace: buyNowSelectedPlace } : {}),
           },
         });
       } else {
@@ -903,11 +1121,7 @@ export const placeOrderQR = async (req: Request, res: Response) => {
           transactionId: trimmedTxId,
           paymentScreenshot: screenshotUrl,
           signatureValid: null,
-          notes: trimmedTxId
-            ? `UTR: ${trimmedTxId}`
-            : screenshotUrl
-            ? "Payment screenshot attached"
-            : "Paid via QR code (proof pending/optional)",
+          notes: trimmedTxId ? `UTR: ${trimmedTxId}` : "Payment screenshot attached",
           gatewayResponse: {
             transactionId: trimmedTxId,
             paymentScreenshot: screenshotUrl,
@@ -1114,7 +1328,7 @@ export const getOrders = async (req: Request, res: Response) => {
           items: {
             include: {
               product: {
-                select: { id: true, name: true, image: true, price: true },
+                select: { id: true, name: true, image: true, price: true, isDailyProduct: true },
               },
               // Which size/color/storage/etc. was actually purchased — see
               // mongoose.ts's ProductVariant. Absent (null) for a plain-SKU item.
@@ -1262,7 +1476,7 @@ export const getOrdersForAdmin = async (req: Request, res: Response) => {
           items: {
             include: {
               product: {
-                select: { id: true, name: true, price: true, image: true },
+                select: { id: true, name: true, price: true, image: true, isDailyProduct: true },
               },
               // See getOrders's identical include — which option was purchased.
               variant: true,
@@ -1484,6 +1698,18 @@ export const updateStatus = async (req: Request, res: Response) => {
     }
     if (orderStatus === "DELIVERED" && order.orderStatus !== "SHIPPED") {
       return res.status(400).json({ message: "An order must be marked SHIPPED before it can be marked DELIVERED." });
+    }
+
+    // Guard against fulfilling or shipping unpaid online/QR orders
+    const isOnlinePayment = order.paymentMethod === "ONLINE" || order.paymentMethod === "QR";
+    if (
+      isOnlinePayment &&
+      order.paymentStatus !== "PAID" &&
+      (orderStatus === "CONFIRMED" || orderStatus === "SHIPPED" || orderStatus === "DELIVERED")
+    ) {
+      return res.status(400).json({
+        message: `Cannot update order #${id.slice(-6)} to ${orderStatus}: Payment has not been received (Payment Status is ${order.paymentStatus || "PENDING"}). Online orders must be paid before fulfilling or shipping.`,
+      });
     }
 
     // Resolving the courier before the order update means a bad delivery-partner
@@ -1840,7 +2066,7 @@ export const getOrderById = async (req: Request, res: Response) => {
         placedByAdmin: { select: { id: true, username: true, email: true, role: true } },
         items: {
           include: {
-            product: { select: { id: true, name: true, image: true, price: true, code: true } },
+            product: { select: { id: true, name: true, image: true, price: true, code: true, isDailyProduct: true } },
             // See getOrders's identical include — which option was purchased.
             variant: true,
           },
@@ -1903,7 +2129,7 @@ export const getBulkInvoices = async (req: Request, res: Response) => {
         placedByAdmin: { select: { id: true, username: true, email: true, role: true } },
         items: {
           include: {
-            product: { select: { id: true, name: true, image: true, price: true, code: true } },
+            product: { select: { id: true, name: true, image: true, price: true, code: true, isDailyProduct: true } },
             variant: true,
           },
         },
@@ -1961,6 +2187,7 @@ const getCustomerRecentAddress = async (userId: string | mongoose.Types.ObjectId
       const sa = lastOrder.shippingAddress;
       return {
         fullAddress: sa.fullAddress || sa.address || sa.street || "",
+        locality: sa.locality || "",
         city: sa.city || "",
         state: sa.state || "",
         zipCode: sa.zipCode || sa.pincode || sa.pinCode || "",
@@ -1975,6 +2202,7 @@ const getCustomerRecentAddress = async (userId: string | mongoose.Types.ObjectId
     if (savedAddr && savedAddr.fullAddress) {
       return {
         fullAddress: savedAddr.fullAddress || "",
+        locality: (savedAddr as any).locality || "",
         city: savedAddr.city || "",
         state: savedAddr.state || "",
         zipCode: savedAddr.zipCode || "",
@@ -2265,7 +2493,7 @@ export const placeAdminOrder = async (req: Request, res: Response) => {
       customerId?: string;
       newCustomer?: { username: string; phone: string; email?: string };
       items: Array<{ productId: string; variantId?: string | null; quantity: number }>;
-      address?: { fullAddress?: string; city?: string; state?: string; zipCode?: string; country?: string };
+      address?: { fullAddress?: string; locality?: string; city?: string; state?: string; zipCode?: string; country?: string };
       paymentMethod: "CASH" | "POD";
       paymentNote?: string;
       couponId?: string;
@@ -2509,6 +2737,7 @@ export const placeAdminOrder = async (req: Request, res: Response) => {
           couponId: resolvedCouponId,
           shippingAddress: {
             fullAddress: address?.fullAddress?.trim() || "",
+            locality: address?.locality?.trim() || undefined,
             city: address?.city?.trim() || "",
             state: address?.state?.trim() || "",
             zipCode: address?.zipCode?.trim() || "",
@@ -2642,7 +2871,8 @@ export const lookupPincode = async (req: Request, res: Response) => {
           const fetchedDistrict = (po.District && po.District !== "NA") ? po.District : "";
           const fetchedCity = fetchedDistrict || po.Block || po.Name || "";
           const fetchedState = po.State || "";
-          return res.json({ success: true, city: fetchedCity, district: fetchedDistrict, state: fetchedState });
+          const localities = Array.from(new Set(postOffices.map((p: any) => (p?.Name || "").trim()).filter(Boolean))).sort();
+          return res.json({ success: true, city: fetchedCity, district: fetchedDistrict, state: fetchedState, localities });
         }
       }
     }

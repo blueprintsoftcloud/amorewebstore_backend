@@ -13,6 +13,7 @@ export const verifyPaymentSchema = z.object({
     .min(1),
   buyNowProductId: z.string().optional(),
   buyNowVariantId: z.string().nullable().optional(),
+  buyNowSelectedPlace: z.string().nullable().optional(),
 });
 
 export const updateOrderStatusSchema = z

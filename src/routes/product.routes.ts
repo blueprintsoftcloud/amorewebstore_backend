@@ -8,6 +8,8 @@ import {
   adminStockSummary,
   productAdminDetail,
   quickStockUpdate,
+  toggleProductDeliverToAllPlaces,
+  bulkToggleDailyDeliverToAllPlaces,
 } from "../controllers/product.controller";
 import {
   listVariants,
@@ -32,6 +34,8 @@ const router = Router();
 router.get("/stock-summary", authMiddleware, adminOrStaff("PRODUCT_VIEW"), adminStockSummary);
 router.get("/detail/:id", authMiddleware, adminOrStaff("PRODUCT_VIEW"), productAdminDetail);
 router.patch("/:id/quick-stock", authMiddleware, adminOrStaff("PRODUCT_EDIT"), quickStockUpdate);
+router.patch("/:id/toggle-all-places", authMiddleware, adminOrStaff("PRODUCT_EDIT"), toggleProductDeliverToAllPlaces);
+router.post("/bulk-toggle-all-places", authMiddleware, adminOrStaff("PRODUCT_EDIT"), bulkToggleDailyDeliverToAllPlaces);
 
 router.get("/list", authMiddleware, adminOrStaff("PRODUCT_VIEW"), productList);
 router.post(

@@ -1,6 +1,7 @@
 import { Request, Response } from "express";
 import { Cart, CartItem, Product } from "../models/mongoose";
 import logger from "../utils/logger";
+import { getActiveDailyPlaces, filterValidPlaces } from "../utils/dailyPlacesSync";
 
 // Helper: emit customer-cart-update to admin room
 const emitCartUpdate = (req: Request, userId: string, cartCount: number) => {
@@ -52,6 +53,8 @@ const CART_INCLUDE = {
           stock: true,
           isActive: true,
           categoryId: true,
+          isDailyProduct: true,
+          availablePlaces: true,
         },
       },
       variant: true,
@@ -62,7 +65,7 @@ const CART_INCLUDE = {
 // POST /api/cart/add  (authenticated)
 export const cartAdd = async (req: Request, res: Response) => {
   try {
-    const { productId, quantity = 1, variantId } = req.body;
+    const { productId, quantity = 1, variantId, selectedPlace } = req.body;
     const userId = req.user!.id;
 
     if (!productId)
@@ -75,6 +78,27 @@ export const cartAdd = async (req: Request, res: Response) => {
       return res
         .status(404)
         .json({ message: "Product not found or unavailable" });
+    }
+
+    let resolvedPlace: string | null = null;
+    if ((product as any).isDailyProduct) {
+      const activePlaces = await getActiveDailyPlaces();
+      const deliverToAll = Boolean((product as any).deliverToAllPlaces);
+      const allowedPlaces: string[] = deliverToAll
+        ? activePlaces
+        : filterValidPlaces(
+            Array.isArray((product as any).availablePlaces) ? (product as any).availablePlaces : [],
+            activePlaces
+          );
+      const requested = String(selectedPlace ?? "").trim();
+      if (!requested) {
+        return res.status(400).json({ message: "Please select a delivery place for this daily product" });
+      }
+      const matched = allowedPlaces.find((p) => p.trim().toLowerCase() === requested.toLowerCase());
+      if (!matched) {
+        return res.status(400).json({ message: "Selected place is not available for this daily product" });
+      }
+      resolvedPlace = matched;
     }
 
     // A product with variant rows requires one to be picked — see ProductVariant in
@@ -111,10 +135,13 @@ export const cartAdd = async (req: Request, res: Response) => {
     // Safety: bridge may omit items array on a brand-new cart
     if (!Array.isArray(cart.items)) cart = { ...cart, items: [] };
 
-    // Upsert cart item — matched on (productId, variantId) so two different sizes of
-    // the same product become two separate cart rows, not merged into one.
+    // Upsert cart item — matched on (productId, variantId, selectedPlace) so two different
+    // sizes or delivery places of the same product stay distinct cart rows.
     const existingItem = (cart.items as any[]).find(
-      (i: any) => String(i.productId) === String(productId) && String(i.variantId ?? "") === String(variant?.id ?? ""),
+      (i: any) =>
+        String(i.productId) === String(productId) &&
+        String(i.variantId ?? "") === String(variant?.id ?? "") &&
+        String(i.selectedPlace ?? "") === String(resolvedPlace ?? ""),
     );
     if (existingItem) {
       await prisma.cartItem.update({
@@ -123,7 +150,13 @@ export const cartAdd = async (req: Request, res: Response) => {
       });
     } else {
       await prisma.cartItem.create({
-        data: { cartId: cart.id, productId, variantId: variant?.id ?? null, quantity: Number(quantity) },
+        data: {
+          cartId: cart.id,
+          productId,
+          variantId: variant?.id ?? null,
+          selectedPlace: resolvedPlace,
+          quantity: Number(quantity),
+        },
       });
     }
 
@@ -167,9 +200,10 @@ export const cartList = async (req: Request, res: Response) => {
     }
 
     // Fetch cart items and populate product + variant via Mongoose (reliable, no bridge layer)
+    const activePlaces = await getActiveDailyPlaces();
     const rawItems = await CartItem
       .find({ cartId: cart._id })
-      .populate<{ productId: any }>('productId', 'name price discount image stock isActive categoryId')
+      .populate<{ productId: any }>('productId', 'name price discount image stock isActive categoryId isDailyProduct deliverToAllPlaces availablePlaces')
       .populate<{ variantId: any }>('variantId', 'options stock priceOverride discountOverride isActive image secondaryImage images')
       .lean();
 
@@ -195,6 +229,7 @@ export const cartList = async (req: Request, res: Response) => {
           cartId: String(i.cartId),
           productId: String(prod._id),
           variantId: variant ? String(variant._id) : null,
+          selectedPlace: i.selectedPlace ?? null,
           quantity: i.quantity,
           // Generic, admin-named axes (Storage/Color, Weight, Metal/Weight, ...) —
           // see mongoose.ts's ProductVariant. {} for a plain non-variant cart item.
@@ -212,6 +247,11 @@ export const cartList = async (req: Request, res: Response) => {
             stock: variant ? variant.stock : prod.stock,
             isActive: prod.isActive,
             categoryId: prod.categoryId ? String(prod.categoryId) : null,
+            isDailyProduct: Boolean(prod.isDailyProduct),
+            deliverToAllPlaces: Boolean(prod.deliverToAllPlaces),
+            availablePlaces: prod.isDailyProduct && prod.deliverToAllPlaces
+              ? activePlaces
+              : Array.isArray(prod.availablePlaces) ? prod.availablePlaces : [],
           },
         };
       });
@@ -247,13 +287,21 @@ export const cartRemove = async (req: Request, res: Response) => {
     // cartAdd's (productId, variantId) upsert key. Omitted for variant-less products,
     // where a product only ever has one cart row anyway.
     const variantId = (req.query.variantId as string) || null;
+    const selectedPlace = req.query.selectedPlace !== undefined ? String(req.query.selectedPlace).trim() : undefined;
     const userId = req.user!.id;
 
     const cart = await prisma.cart.findUnique({ where: { userId } });
     if (!cart) return res.status(400).json({ message: "Cart not found" });
 
+    const deleteWhere: Record<string, any> = variantId
+      ? { cartId: cart.id, productId, variantId }
+      : { cartId: cart.id, productId };
+    if (selectedPlace !== undefined) {
+      deleteWhere.selectedPlace = selectedPlace || null;
+    }
+
     await prisma.cartItem.deleteMany({
-      where: variantId ? { cartId: cart.id, productId, variantId } : { cartId: cart.id, productId },
+      where: deleteWhere,
     });
 
     const updatedCart = await prisma.cart.findUnique({
@@ -318,7 +366,7 @@ export const cartClear = async (req: Request, res: Response) => {
 export const updateProductQuantity = async (req: Request, res: Response) => {
   try {
     const productId = req.params.productId as string;
-    const { quantity, variantId } = req.body;
+    const { quantity, variantId, selectedPlace } = req.body;
     const userId = req.user!.id;
 
     if (!quantity || Number(quantity) < 1) {
@@ -331,9 +379,12 @@ export const updateProductQuantity = async (req: Request, res: Response) => {
     });
     if (!cart) return res.status(400).json({ message: "Cart not found" });
 
-    // Same (productId, variantId) match as cartAdd's upsert — see there for why.
+    // Same (productId, variantId, selectedPlace) match as cartAdd's upsert — see there for why.
     const item = cart.items.find(
-      (i: any) => String(i.productId) === String(productId) && String(i.variantId ?? "") === String(variantId ?? ""),
+      (i: any) =>
+        String(i.productId) === String(productId) &&
+        String(i.variantId ?? "") === String(variantId ?? "") &&
+        (selectedPlace === undefined || String(i.selectedPlace ?? "") === String(selectedPlace ?? "")),
     );
     if (!item) return res.status(400).json({ message: "Product not in cart" });
 
