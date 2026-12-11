@@ -15,6 +15,7 @@ import { sendNotification } from "../services/notification.service";
 import { restoreStock, checkLowStock } from "../services/inventory.service";
 import { syncProductFromVariants } from "../utils/productVariant";
 import { uploadToCloudinary } from "../config/cloudinary";
+import { syncOrderToOdoo } from "../services/odoo.service";
 
 // ── Notification Helper ───────────────────────────────────────────────────────
 /**
@@ -427,6 +428,9 @@ export const verifyPayment = async (req: Request, res: Response) => {
 
       res.status(200).json({ message: "Success", order: updated });
 
+      // Non-blocking background sync to Odoo ERP
+      void syncOrderToOdoo(order.id);
+
       // Payment is already confirmed and committed at this point — notifications and
       // the confirmation email are best-effort (each already caught/logged on its own
       // below), so they run after the response instead of adding an SMTP round-trip
@@ -599,6 +603,7 @@ export const handleRazorpayWebhook = async (req: Request, res: Response) => {
       });
 
       if (updated) {
+        void syncOrderToOdoo(order.id);
         void (async () => {
           try {
             const user = await prisma.user.findUnique({
@@ -885,6 +890,9 @@ export const placeOrderPOD = async (req: Request, res: Response) => {
 
     res.status(200).json({ message: "Order placed successfully via POD", order });
 
+    // Non-blocking background sync to Odoo ERP
+    void syncOrderToOdoo(order.id);
+
     // Order is already committed at this point — notifications and the confirmation
     // email are best-effort (each already caught/logged on its own below), so they
     // run after the response instead of adding their round-trip time to checkout.
@@ -1135,6 +1143,9 @@ export const placeOrderQR = async (req: Request, res: Response) => {
     });
 
     res.status(200).json({ message: "Order placed successfully via QR", order });
+
+    // Non-blocking background sync to Odoo ERP
+    void syncOrderToOdoo(order.id);
 
     void (async () => {
       try {
@@ -2774,6 +2785,7 @@ export const placeAdminOrder = async (req: Request, res: Response) => {
     });
 
     // ── 6. Notifications ─────────────────────────────────────────────────────
+    void syncOrderToOdoo(order.id);
     const shortId = order.id.slice(-6);
     const admin = await prisma.user.findUnique({ where: { id: adminId }, select: { username: true } });
     const adminRecipients = await getAdminRecipients();

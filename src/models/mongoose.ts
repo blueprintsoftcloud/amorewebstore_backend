@@ -530,6 +530,9 @@ export interface IOrder extends Document {
   shippedAt?: Date;
   invoicePrinted?: boolean;
   invoicePrintedAt?: Date | null;
+  odooOrderId?: number | null;
+  odooSyncStatus?: 'PENDING' | 'SYNCED' | 'FAILED' | 'SKIPPED';
+  odooSyncError?: string | null;
   items?: IOrderItem[]; // populated
   createdAt: Date;
   updatedAt: Date;
@@ -576,6 +579,13 @@ const OrderSchema = new Schema<IOrder>(
     shippedAt: Date,
     invoicePrinted: { type: Boolean, default: false },
     invoicePrintedAt: { type: Date, default: null },
+    odooOrderId: { type: Number, default: null },
+    odooSyncStatus: {
+      type: String,
+      enum: ['PENDING', 'SYNCED', 'FAILED', 'SKIPPED'],
+      default: 'PENDING',
+    },
+    odooSyncError: { type: String, default: null },
   },
   { timestamps: true }
 );
@@ -586,6 +596,7 @@ OrderSchema.index({ createdAt: -1 });
 OrderSchema.index({ paymentStatus: 1, createdAt: -1 });
 OrderSchema.index({ placedByAdminId: 1 });
 OrderSchema.index({ invoicePrinted: 1, createdAt: -1 });
+OrderSchema.index({ odooSyncStatus: 1, createdAt: -1 });
 
 export const Order = mongoose.model<IOrder>('Order', OrderSchema);
 export const OrderItem = mongoose.model<IOrderItem>('OrderItem', OrderItemSchema);

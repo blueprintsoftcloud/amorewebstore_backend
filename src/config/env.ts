@@ -89,6 +89,13 @@ const envSchema = z.object({
 
   // CSRF — secret used to sign the double-submit CSRF cookie/token pair.
   CSRF_SECRET: z.string().default("dev_csrf_secret_change_me"),
+
+  // Odoo ERP Order Sync (optional — disabled unless ODOO_ENABLED=true)
+  ODOO_ENABLED: z.string().default("false"),
+  ODOO_URL: z.string().default(""),
+  ODOO_DB: z.string().default(""),
+  ODOO_USERNAME: z.string().default(""),
+  ODOO_API_KEY: z.string().default(""),
 });
 
 const parsed = envSchema.safeParse(process.env);

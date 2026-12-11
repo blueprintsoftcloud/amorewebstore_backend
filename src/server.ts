@@ -19,6 +19,7 @@ import { requestId } from "./middleware/requestId.middleware";
 import initSocket from "./socket/socketManager";
 import { initNotificationService } from "./services/notification.service";
 import { initMaintenanceSchedule } from "./services/maintenance.service";
+import { initOdooSyncSchedule } from "./services/odoo.service";
 import { startHealthMonitor, stopHealthMonitor } from "./monitoring/healthMonitor";
 import { syncDailyPlacesWithProducts } from "./utils/dailyPlacesSync";
 
@@ -260,6 +261,7 @@ connectDB()
   .then(() => {
     console.log("MongoDB connected.");
     initMaintenanceSchedule();
+    initOdooSyncSchedule();
     startHealthMonitor();
     syncDailyPlacesWithProducts().catch((e) => console.error("syncDailyPlacesWithProducts err", e));
   })
