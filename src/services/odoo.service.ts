@@ -257,16 +257,12 @@ export async function syncOrderToOdoo(orderId: string): Promise<void> {
         type: "consu",
       });
 
-      const lineDesc = item.selectedPlace
-        ? `${displayName} [Local Delivery: ${item.selectedPlace}]`
-        : displayName;
-
       orderLines.push([
         0,
         0,
         {
           product_id: odooProductId,
-          name: lineDesc,
+          name: displayName,
           product_uom_qty: Number(item.quantity),
           price_unit: Number(item.price),
         },
